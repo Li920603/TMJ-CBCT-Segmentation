@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 3D U-Net：编码器-解码器 + 跳跃连接（开题报告指定架构）。
 - 双卷积块（Conv3d + Norm + LeakyReLU）×2
@@ -7,8 +6,8 @@
 """
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 
 def _norm_layer(kind, ch):

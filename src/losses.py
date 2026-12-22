@@ -1,9 +1,7 @@
-# -*- coding: utf-8 -*-
 """损失函数：Dice Loss + 交叉熵 混合损失（应对前景/背景体素极度不平衡）。"""
 
-import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 
 class SoftDiceLoss(nn.Module):

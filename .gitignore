@@ -1,6 +1,12 @@
-data/
+/data/
 outputs/
 __pycache__/
 *.pyc
 *.pt
 .ipynb_checkpoints/
+*.nii
+*.nii.gz
+*.dcm
+.venv/
+.ruff_cache/
+.pytest_cache/

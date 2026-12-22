@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 冒烟测试：用合成数据快速验证 数据->模型->训练->推理->评估->可视化 全链路。
 CPU 上约 5~8 分钟跑完。真实训练前请务必先跑通此脚本。
@@ -9,21 +8,23 @@ CPU 上约 5~8 分钟跑完。真实训练前请务必先跑通此脚本。
 
 import os
 import sys
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import numpy as np
-import torch
 from dataclasses import replace
 
+import nibabel as nib
+import numpy as np
+import torch
+
 from src.config import CFG
+from src.data.dataset import list_samples, split_by_patient
 from src.data.synthetic import generate_synthetic_dataset
-from src.train import train
 from src.infer import sliding_window_inference
 from src.metrics import evaluate_case
-from src.visualize import visualize_case
 from src.models.unet3d import build_model
-from src.data.dataset import list_samples, split_by_patient
-import nibabel as nib
+from src.train import train
+from src.visualize import visualize_case
 
 
 def main():
@@ -36,7 +37,7 @@ def main():
                   norm="batch",
                   patch_size=(32, 32, 32),
                   batch_size=2,
-                  iters_per_epoch=20,
+                  iters_per_epoch=40,
                   pos_sample_prob=0.5,
                   epochs=20,
                   early_stop_patience=15,
@@ -60,7 +61,7 @@ def main():
     print("步骤 3/4：滑动窗口推理 + 定量评估")
     print("=" * 50)
     ckpt = torch.load(os.path.join(cfg.out_dir, "best_model.pt"), map_location="cpu",
-                      weights_only=False)
+                      weights_only=True)
     model = build_model(cfg)
     model.load_state_dict(ckpt["model"])
     samples = list_samples(cfg.proc_dir)
@@ -86,7 +87,8 @@ def main():
     visualize_case(image, gt, pred, out_png, title=f"Smoke Test - {cid}")
     print(f"可视化已保存: {out_png}")
 
-    assert best_dice > 0.3, f"冒烟测试失败：验证 Dice={best_dice:.4f} 过低"
+    if best_dice < 0.85 or metrics[1]["dice"] < 0.80:
+        raise RuntimeError("Synthetic regression below acceptance thresholds (val 0.85, test 0.80)")
     print(f"\n冒烟测试通过！验证 Dice = {best_dice:.4f}，全链路工作正常。")
     print("下一步：下载真实数据 python -m src.data.download_dataset --out data/raw")
 

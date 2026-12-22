@@ -1,144 +1,207 @@
-# -*- coding: utf-8 -*-
-"""
-数据预处理管道 —— 对应开题报告要求的四步：
-  1) 方向标准化：统一到 RAS 方向
-  2) 体素重采样：统一到 target_spacing（影像三线性插值 / 标注最近邻插值）
-  3) 强度归一化：骨组织窗截断 + z-score 标准化
-  4) ROI 提取：以标注包围盒为中心裁剪感兴趣区域
+"""Project 03: shared image-only preprocessing and aligned supervised targets."""
 
-依赖仅 numpy / scipy / nibabel，CPU 即可运行。
-"""
+import argparse
+import json
+from dataclasses import replace
+from pathlib import Path
 
-import os
-import numpy as np
 import nibabel as nib
-from scipy import ndimage
+import numpy as np
+from nibabel.processing import resample_from_to, resample_to_output
+
+from src.config import CFG
 
 
-# ---------------------------------------------------------------- 方向标准化
-def to_canonical(nii: nib.Nifti1Image) -> nib.Nifti1Image:
-    """把影像重定向到最接近的 RAS 标准方向，消除 CBCT 头朝向差异。"""
-    return nib.as_closest_canonical(nii)
+def check_volume(nii):
+    if len(nii.shape) != 3 or nii.header.get_xyzt_units()[0] not in ("mm", "unknown"):
+        raise ValueError("Expected a 3D volume in millimetres")
+    if not np.isfinite(nii.affine).all() or np.linalg.matrix_rank(nii.affine) != 4:
+        raise ValueError("Invalid spatial affine")
 
 
-# ---------------------------------------------------------------- 体素重采样
-def resample_image(img: np.ndarray, old_spacing, new_spacing, order: int) -> np.ndarray:
-    """
-    按体素间距比例缩放体数据。
-    img: (D, H, W) 的 numpy 数组（nibabel get_fdata 转置后）
-    order: 影像用 1（三线性），标注必须用 0（最近邻）——否则标签会被插值污染！
-    """
-    zoom_factors = [o / n for o, n in zip(old_spacing, new_spacing)]
-    resampled = ndimage.zoom(img, zoom_factors, order=order)
-    return resampled
+def resample_nifti(nii, new_spacing, is_label):
+    """Axis-aligned RAS grid covering the source voxel centres."""
+    check_volume(nii)
+    src = nib.Nifti1Image(nii.get_fdata(dtype=np.float32), nii.affine)
+    return resample_to_output(
+        src,
+        voxel_sizes=new_spacing,
+        order=0 if is_label else 1,
+        cval=0 if is_label else float(src.dataobj.min()),
+    )
 
 
-def resample_nifti(nii: nib.Nifti1Image, new_spacing, is_label: bool) -> nib.Nifti1Image:
-    data = np.asanyarray(nii.dataobj)
-    old_spacing = nii.header.get_zooms()[:3]          # (x, y, z)
-    # nibabel 数组轴顺序为 (x, y, z)，直接逐轴缩放即可
-    zoom_factors = [o / n for o, n in zip(old_spacing, new_spacing)]
-    new_data = ndimage.zoom(data, zoom_factors, order=0 if is_label else 1)
-    if is_label:
-        new_data = np.round(new_data).astype(np.uint8)
+def normalize_intensity(img, clip_range):
+    if not np.isfinite(img).all():
+        raise ValueError("Non-finite CBCT intensity")
+    img = np.clip(img, *clip_range).astype(np.float32, copy=False)
+    std = img.std()
+    return (img - img.mean()) / (std if std > 1e-6 else 1.0)
+
+
+def prepare_image(nii, cfg):
+    """No mask, coordinates or patient metadata are needed at prediction time."""
+    grid = resample_nifti(nii, cfg.target_spacing, is_label=False)
+    image = normalize_intensity(np.asarray(grid.dataobj), cfg.clip_range)
+    return nib.Nifti1Image(image, grid.affine)
+
+
+def aligned_label(path, grid, num_classes):
+    """Never interpret a side suffix as an anatomical class."""
+    src = nib.load(path)
+    check_volume(src)
+    raw = np.asarray(src.dataobj)
+    if not np.isfinite(raw).all() or raw.min() < 0 or not np.equal(raw, np.floor(raw)).all():
+        raise ValueError(f"{path}: expected non-negative integer labels")
+    if num_classes == 2:
+        data = (raw > 0).astype(np.uint8)
+    elif num_classes == 3 and np.array_equal(np.unique(raw), [0, 1, 2]):
+        data = raw.astype(np.uint8)
     else:
-        new_data = new_data.astype(np.float32)
-    new_affine = nii.affine.copy()
-    scale = np.diag([n / o for o, n in zip(old_spacing, new_spacing)] + [1.0])
-    new_affine = new_affine @ scale
-    return nib.Nifti1Image(new_data, new_affine)
+        raise ValueError(f"{path}: three classes require 0=background, 1=condyle, 2=fossa")
+    # A size match alone cannot establish spatial correspondence.
+    transform = np.linalg.inv(grid.affine) @ src.affine
+    points = np.argwhere(data)
+    if not len(points):
+        raise ValueError(f"{path}: empty mask")
+    mapped = nib.affines.apply_affine(transform, points)
+    if np.any(mapped < -0.5) or np.any(mapped >= np.array(grid.shape) - 0.5):
+        raise ValueError(f"{path}: foreground outside image; check DICOM and NIfTI geometry")
+    mask = resample_from_to(nib.Nifti1Image(data, src.affine), grid, order=0, mode="grid-constant")
+    result = np.asarray(mask.dataobj)
+    if any(not np.any(result == c) for c in range(1, num_classes)):
+        raise ValueError(f"{path}: foreground lost in resampling")
+    return result
 
 
-# ---------------------------------------------------------------- 强度归一化
-def normalize_intensity(img: np.ndarray, clip_range) -> np.ndarray:
-    """窗宽窗位截断 + z-score 标准化（统计量在全图上计算）。"""
-    img = np.clip(img, clip_range[0], clip_range[1]).astype(np.float32)
-    mean, std = img.mean(), img.std()
-    if std < 1e-6:
-        std = 1.0
-    return (img - mean) / std
-
-
-# ---------------------------------------------------------------- ROI 提取
-def bbox_from_mask(mask: np.ndarray, margin: int = 0):
-    """计算前景包围盒并外扩 margin，裁剪到图像范围内。"""
+def bbox_from_mask(mask, margin=0):
     idx = np.where(mask > 0)
-    if len(idx[0]) == 0:
-        raise ValueError("标注为空，无法提取 ROI")
+    if not len(idx[0]):
+        raise ValueError("Empty ROI")
     lo = [max(int(i.min()) - margin, 0) for i in idx]
     hi = [min(int(i.max()) + margin + 1, s) for i, s in zip(idx, mask.shape)]
     return lo, hi
 
 
-def crop_to_bbox(img: np.ndarray, lo, hi) -> np.ndarray:
-    return img[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+def crop_to_bbox(img, lo, hi):
+    return img[tuple(slice(a, b) for a, b in zip(lo, hi))]
 
 
-def pad_to_size(arr: np.ndarray, target, pad_value=0) -> np.ndarray:
-    """把数组对称 padding 到至少 target 尺寸。"""
-    pads = []
-    for s, t in zip(arr.shape, target):
-        total = max(t - s, 0)
-        pads.append((total // 2, total - total // 2))
-    return np.pad(arr, pads, mode="constant", constant_values=pad_value)
+def save_volume(array, affine, path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    out = nib.Nifti1Image(array, affine)
+    out.header.set_xyzt_units("mm")
+    nib.save(out, path)
 
 
-# ---------------------------------------------------------------- 单例处理
-def process_case(image_path, label_path, out_image_path, out_label_path, cfg):
-    """处理单例（一侧 TMJ）：方向标准化→重采样→归一化→ROI 裁剪→保存。"""
-    img_nii = to_canonical(nib.load(image_path))
-    lab_nii = to_canonical(nib.load(label_path))
-
-    img_nii = resample_nifti(img_nii, cfg.target_spacing, is_label=False)
-    lab_nii = resample_nifti(lab_nii, cfg.target_spacing, is_label=True)
-
-    img = np.asanyarray(img_nii.dataobj).astype(np.float32)
-    lab = (np.asanyarray(lab_nii.dataobj) > 0).astype(np.uint8)  # 二值化：>0 即为关节
-
-    # 真实数据中影像与标注的原始形状/重采样取整可能不一致，统一裁到公共形状
-    if img.shape != lab.shape:
-        common = tuple(min(a, b) for a, b in zip(img.shape, lab.shape))
-        sl = tuple(slice(0, s) for s in common)
-        img, lab = img[sl], lab[sl]
-
-    img = normalize_intensity(img, cfg.clip_range)
-
-    lo, hi = bbox_from_mask(lab, margin=cfg.roi_margin)
-    img = crop_to_bbox(img, lo, hi)
+def save_roi(grid, lab, out_image_path, out_label_path, cfg):
+    lo, hi = bbox_from_mask(lab, cfg.roi_margin)
+    img = crop_to_bbox(np.asarray(grid.dataobj), lo, hi)
     lab = crop_to_bbox(lab, lo, hi)
-
-    img = pad_to_size(img, cfg.roi_size, pad_value=float(img.min()))
-    lab = pad_to_size(lab, cfg.roi_size, pad_value=0)
-
-    os.makedirs(os.path.dirname(out_image_path), exist_ok=True)
-    nib.save(nib.Nifti1Image(img.astype(np.float32), img_nii.affine), out_image_path)
-    nib.save(nib.Nifti1Image(lab.astype(np.uint8), lab_nii.affine), out_label_path)
+    extra = np.maximum(np.array(cfg.roi_size) - img.shape, 0)
+    left = extra // 2
+    pads = list(zip(left, extra - left))
+    offset = np.eye(4)
+    offset[:3, 3] = lo - left
+    affine = grid.affine @ offset
+    img = np.pad(img, pads, constant_values=img.min())
+    save_volume(img, affine, out_image_path)
+    save_volume(np.pad(lab, pads), affine, out_label_path)
     return img.shape
 
 
-def run_preprocessing(cfg):
-    """遍历 raw_dir 下所有患者，把左右侧 TMJ 各存为一个样本。"""
-    cases = sorted(d for d in os.listdir(cfg.raw_dir)
-                   if os.path.isdir(os.path.join(cfg.raw_dir, d)))
-    print(f"共发现 {len(cases)} 例患者")
-    for case in cases:
-        case_dir = os.path.join(cfg.raw_dir, case)
-        image_path = os.path.join(case_dir, cfg.image_name)
-        if not os.path.exists(image_path):
-            print(f"  [跳过] {case}: 未找到 {cfg.image_name}（需先运行 dicom_to_nifti.py）")
+def process_case(image_path, label_path, out_image_path, out_label_path, cfg):
+    """Single-side ROI baseline retained for earlier experiments."""
+    grid = prepare_image(nib.load(image_path), cfg)
+    label = aligned_label(label_path, grid, cfg.num_classes)
+    return save_roi(grid, label, out_image_path, out_label_path, cfg)
+
+
+def run_preprocessing(cfg, preview=False):
+    dest = Path(cfg.proc_dir)
+    if dest.exists() and any(dest.iterdir()):
+        raise ValueError("Use an empty --proc-dir to avoid mixing cohorts or label conventions")
+    dest.mkdir(parents=True, exist_ok=True)
+    cases, skipped = [], []
+    if preview:
+        from src.visualize import visualize_case
+    for folder in sorted(p for p in Path(cfg.raw_dir).iterdir() if p.is_dir()):
+        image = folder / cfg.image_name
+        labels = [
+            (side, folder / (folder.name + suffix))
+            for side, suffix in zip(("L", "R"), cfg.label_suffixes)
+        ]
+        present = [(s, p) for s, p in labels if p.is_file()]
+        if not image.is_file() or not present or (cfg.mode == "full" and len(present) != 2):
+            skipped.append(folder.name)
+            print(f"[跳过] {folder.name}: missing image or required side(s)")
             continue
-        for suffix, side in zip(cfg.label_suffixes, ["L", "R"]):
-            label_path = os.path.join(case_dir, f"{case}{suffix}")
-            if not os.path.exists(label_path):
-                print(f"  [跳过] {case}-{side}: 标注不存在")
-                continue
-            out_img = os.path.join(cfg.proc_dir, f"{case}_{side}", "image.nii.gz")
-            out_lab = os.path.join(cfg.proc_dir, f"{case}_{side}", "label.nii.gz")
-            shape = process_case(image_path, label_path, out_img, out_lab, cfg)
-            print(f"  [完成] {case}_{side} -> ROI shape {shape}")
-    print("预处理全部完成。")
+        grid = prepare_image(nib.load(image), cfg)
+        if cfg.mode == "full":
+            # A missing contralateral annotation must never become a negative label.
+            left, right = [aligned_label(p, grid, cfg.num_classes) for _, p in present]
+            if np.any((left > 0) & (right > 0)):
+                raise ValueError(f"{folder.name}: overlapping side masks")
+            target = dest / folder.name
+            # Uncompressed files allow memory-mapped patch access.
+            save_volume(np.asarray(grid.dataobj), grid.affine, target / "image.nii")
+            lab = np.maximum(left, right)
+            save_volume(lab, grid.affine, target / "label.nii")
+            if preview:
+                visualize_case(
+                    np.asarray(grid.dataobj),
+                    lab,
+                    None,
+                    target / "alignment.png",
+                    title=folder.name,
+                    num_classes=cfg.num_classes,
+                )
+            cases.append(target.name)
+        else:
+            for side, path in present:
+                target = dest / f"{folder.name}_{side}"
+                lab = aligned_label(path, grid, cfg.num_classes)
+                save_roi(grid, lab, target / "image.nii.gz", target / "label.nii.gz", cfg)
+                if preview:
+                    visualize_case(
+                        np.asarray(grid.dataobj),
+                        lab,
+                        None,
+                        target / "alignment.png",
+                        title=target.name,
+                        num_classes=cfg.num_classes,
+                    )
+                cases.append(target.name)
+        print(f"[完成] {folder.name}")
+    if not cases:
+        raise ValueError("No eligible cases")
+    metadata = {
+        "mode": cfg.mode,
+        "num_classes": cfg.num_classes,
+        "cases": cases,
+        "target_spacing": cfg.target_spacing,
+        "clip_range": cfg.clip_range,
+        "skipped": skipped,
+    }
+    (dest / "dataset.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    print(f"Saved {len(cases)} samples; skipped {len(skipped)} patients")
 
 
 if __name__ == "__main__":
-    from src.config import CFG
-    run_preprocessing(CFG)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw-dir", default=CFG.raw_dir)
+    parser.add_argument("--proc-dir", default=CFG.proc_dir)
+    parser.add_argument("--mode", choices=("roi", "full"), default=CFG.mode)
+    parser.add_argument("--classes", type=int, choices=(2, 3), default=CFG.num_classes)
+    parser.add_argument("--preview", action="store_true", help="Save reference overlays for QC")
+    args = parser.parse_args()
+    run_preprocessing(
+        replace(
+            CFG,
+            raw_dir=args.raw_dir,
+            proc_dir=args.proc_dir,
+            mode=args.mode,
+            num_classes=args.classes,
+        ),
+        preview=args.preview,
+    )

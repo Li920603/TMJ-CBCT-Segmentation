@@ -1,60 +1,90 @@
-# -*- coding: utf-8 -*-
-"""
-DICOM 序列 -> NIfTI 体数据转换。
-每例患者文件夹中包含 Slice_XXXX.dcm 切片与 slice.index（完整切片顺序索引）。
-依据 DICOM 头中的像素间距 / 层间距构建仿射矩阵。
-需要: pip install pydicom
-"""
+"""Convert a single, regularly spaced, single-frame CBCT series per directory."""
 
-import os
-import re
-import numpy as np
+import argparse
+from pathlib import Path
+
 import nibabel as nib
-
-try:
-    import pydicom
-except ImportError:
-    pydicom = None
+import numpy as np
+import pydicom
 
 
 def load_dicom_series(case_dir):
-    """读取一个患者文件夹中的全部 DICOM，按实例号排序并堆叠为 3D 体数据。"""
-    assert pydicom is not None, "请先安装 pydicom: pip install pydicom"
-    files = [f for f in os.listdir(case_dir) if f.lower().endswith(".dcm")]
-    files.sort(key=lambda f: int(re.search(r"(\d+)", f).group(1)))
-    assert files, f"{case_dir} 中没有 DICOM 文件"
-    slices = [pydicom.dcmread(os.path.join(case_dir, f)) for f in files]
+    paths = sorted(p for p in Path(case_dir).iterdir() if p.suffix.lower() == ".dcm")
+    if len(paths) < 2:
+        raise ValueError("Expected at least two single-frame .dcm slices")
+    headers = [pydicom.dcmread(p, stop_before_pixels=True) for p in paths]
+    first = headers[0]
+    orientation = np.asarray(first.ImageOrientationPatient, dtype=float).reshape(2, 3)
+    spacing = np.asarray(first.PixelSpacing, dtype=float)
+    if not np.allclose(orientation @ orientation.T, np.eye(2), atol=1e-4):
+        raise ValueError("Invalid direction cosines")
+    if not np.all(np.isfinite(spacing) & (spacing > 0)):
+        raise ValueError("Invalid pixel spacing")
+    for h in headers:
+        if (
+            h.SeriesInstanceUID != first.SeriesInstanceUID
+            or (h.Rows, h.Columns) != (first.Rows, first.Columns)
+            or int(getattr(h, "NumberOfFrames", 1)) != 1
+            or not np.allclose(h.ImageOrientationPatient, orientation.ravel(), atol=1e-5)
+            or not np.allclose(h.PixelSpacing, spacing)
+        ):
+            raise ValueError("Mixed series, multi-frame images or inconsistent slice geometry")
 
-    first = slices[0]
-    px = [float(v) for v in first.PixelSpacing]                 # [row, col] (mm)
-    thick = float(getattr(first, "SliceThickness", px[0]))      # 层厚 (mm)
-    vol = np.stack([s.pixel_array for s in slices], axis=0)     # (D, H, W)
-    vol = vol.astype(np.float32)
-    # 应用 rescale（CBCT 常见）
-    slope = float(getattr(first, "RescaleSlope", 1.0))
-    intercept = float(getattr(first, "RescaleIntercept", 0.0))
-    vol = vol * slope + intercept
+    # DICOM positions refer to the first voxel centre, in LPS millimetres.
+    positions = np.asarray([h.ImagePositionPatient for h in headers], dtype=float)
+    normal = np.cross(*orientation)
+    order = np.argsort(positions @ normal)
+    positions = positions[order]
+    steps = np.diff(positions, axis=0)
+    step = steps.mean(axis=0)
+    if np.any(steps @ normal < 1e-4) or not np.allclose(steps, step, atol=1e-3):
+        raise ValueError("Duplicate or irregular slice positions")
+    lps = np.eye(4)
+    lps[:3, 0] = orientation[0] * spacing[1]
+    lps[:3, 1] = orientation[1] * spacing[0]
+    lps[:3, 2] = step
+    lps[:3, 3] = positions[0]
+    volume = np.empty((first.Columns, first.Rows, len(paths)), dtype=np.float32)
+    for k, idx in enumerate(order):
+        ds = pydicom.dcmread(paths[idx])
+        pixels = ds.pixel_array.astype(np.float32)
+        volume[:, :, k] = pixels.T * float(getattr(ds, "RescaleSlope", 1)) + float(
+            getattr(ds, "RescaleIntercept", 0)
+        )
+    result = nib.Nifti1Image(volume, np.diag([-1, -1, 1, 1]) @ lps)
+    result.header.set_xyzt_units("mm")
+    return result
 
-    # nibabel 约定 (x, y, z)，numpy 为 (z, y, x) -> 转置
-    vol_xyz = np.transpose(vol, (2, 1, 0))
-    affine = np.diag([px[1], px[0], thick, 1.0])
-    return nib.Nifti1Image(vol_xyz, affine)
 
-
-def run_dicom_to_nifti(raw_dir, image_name="image.nii.gz"):
-    cases = sorted(d for d in os.listdir(raw_dir) if os.path.isdir(os.path.join(raw_dir, d)))
-    for case in cases:
-        case_dir = os.path.join(raw_dir, case)
-        out = os.path.join(case_dir, image_name)
-        if os.path.exists(out):
+def run_dicom_to_nifti(raw_dir, image_name="image.nii.gz", overwrite=False):
+    failed = []
+    for case in sorted(p for p in Path(raw_dir).iterdir() if p.is_dir()):
+        out = case / image_name
+        if out.exists() and not overwrite:
+            print(f"[跳过已有文件] {out}")
             continue
         try:
-            nii = load_dicom_series(case_dir)
+            nii = load_dicom_series(case)
             nib.save(nii, out)
-            print(f"[完成] {case}: shape={nii.shape} spacing={nii.header.get_zooms()[:3]}")
-        except Exception as e:
-            print(f"[失败] {case}: {e}")
+            print(f"[完成] {case.name}: shape={nii.shape} spacing={nii.header.get_zooms()[:3]}")
+        except (
+            OSError,
+            ValueError,
+            AttributeError,
+            RuntimeError,
+            pydicom.errors.InvalidDicomError,
+        ) as exc:
+            failed.append(case.name)
+            print(f"[失败] {case.name}: {exc}")
+    if failed:
+        raise RuntimeError(
+            f"Failed to convert {len(failed)} series; review geometry before training"
+        )
 
 
 if __name__ == "__main__":
-    run_dicom_to_nifti("data/raw")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw-dir", default="data/raw")
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+    run_dicom_to_nifti(args.raw_dir, overwrite=args.overwrite)

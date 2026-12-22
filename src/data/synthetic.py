@@ -1,13 +1,13 @@
-# -*- coding: utf-8 -*-
 """
 合成数据生成器：用于在没有真实数据时验证整个训练闭环（冒烟测试）。
 模拟 CBCT 中 TMJ 的大致形态——球形髁突 + 上方杯状关节窝，加入平滑噪声、
 干扰软组织与灰度不均场。
 """
 
-import numpy as np
-import nibabel as nib
 import os
+
+import nibabel as nib
+import numpy as np
 
 
 def make_synthetic_case(shape=(96, 96, 96), seed=0):
@@ -51,7 +51,7 @@ def generate_synthetic_dataset(out_dir, n_cases=6, shape=(96, 96, 96), seed=42):
         img, lab = make_synthetic_case(shape, seed + i)
         d = os.path.join(out_dir, f"synthetic_{i:02d}")
         os.makedirs(d, exist_ok=True)
-        aff = np.eye(4)
+        aff = np.diag([0.4, 0.4, 0.4, 1.0])
         nib.save(nib.Nifti1Image(img, aff), os.path.join(d, "image.nii.gz"))
         nib.save(nib.Nifti1Image(lab, aff), os.path.join(d, "label.nii.gz"))
     print(f"已生成 {n_cases} 例合成数据 -> {out_dir}")
