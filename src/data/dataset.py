@@ -1,23 +1,64 @@
-# -*- coding: utf-8 -*-
 """PyTorch 数据集：加载预处理后的 ROI，支持 patch 采样与在线数据增强。"""
 
-import os
-import numpy as np
+import json
+from pathlib import Path
+
 import nibabel as nib
+import numpy as np
 import torch
-from torch.utils.data import Dataset
 from scipy import ndimage
+from torch.utils.data import Dataset
 
 
 def list_samples(proc_dir):
     """扫描预处理目录，返回 (image_path, label_path, case_id) 列表。"""
     samples = []
-    for d in sorted(os.listdir(proc_dir)):
-        img = os.path.join(proc_dir, d, "image.nii.gz")
-        lab = os.path.join(proc_dir, d, "label.nii.gz")
-        if os.path.exists(img) and os.path.exists(lab):
-            samples.append((img, lab, d))
+    for folder in sorted(p for p in Path(proc_dir).iterdir() if p.is_dir()):
+        for suffix in (".nii.gz", ".nii"):
+            img, lab = folder / ("image" + suffix), folder / ("label" + suffix)
+            if img.is_file() and lab.is_file():
+                samples.append((str(img), str(lab), folder.name))
+                break
     return samples
+
+
+def check_dataset(cfg):
+    samples = list_samples(cfg.proc_dir)
+    manifest = Path(cfg.proc_dir) / "dataset.json"
+    if manifest.exists():
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        if (
+            cfg.mode != meta["mode"]
+            or cfg.num_classes != meta["num_classes"]
+            or sorted(meta["cases"]) != [s[2] for s in samples]
+            or not np.allclose(cfg.target_spacing, meta["target_spacing"])
+            or not np.allclose(cfg.clip_range, meta["clip_range"])
+        ):
+            raise ValueError("Cohort or configuration differs from dataset.json")
+    elif cfg.mode == "full" or cfg.num_classes != 2:
+        raise ValueError("Run preprocessing first; dataset.json is missing")
+    if not samples:
+        raise ValueError("No processed samples")
+    return samples
+
+
+def load_pair(img_path, lab_path, num_classes):
+    ref, mask = nib.load(img_path), nib.load(lab_path)
+    if (
+        len(ref.shape) != 3
+        or ref.shape != mask.shape
+        or not np.allclose(ref.affine, mask.affine, rtol=0, atol=1e-4)
+    ):
+        raise ValueError(f"Misaligned image and mask: {img_path}")
+    image = np.asanyarray(ref.dataobj).astype(np.float32, copy=False)
+    lab = np.asanyarray(mask.dataobj)
+    if lab.dtype == np.uint8:
+        valid = lab.max() < num_classes and all(np.any(lab == c) for c in range(num_classes))
+    else:
+        valid = np.array_equal(np.unique(lab), np.arange(num_classes))
+    if not valid:
+        raise ValueError(f"{lab_path}: expected all labels 0..{num_classes - 1}")
+    return image, lab.astype(np.uint8, copy=False), ref
 
 
 def split_by_patient(samples, val_ratio, test_ratio, seed):
@@ -33,10 +74,12 @@ def split_by_patient(samples, val_ratio, test_ratio, seed):
     pids = sorted(patients.keys())
     rng.shuffle(pids)
     n = len(pids)
-    n_test = max(int(round(n * test_ratio)), 1)
-    n_val = max(int(round(n * val_ratio)), 1)
+    n_test = max(round(n * test_ratio), 1)
+    n_val = max(round(n * val_ratio), 1)
+    if not (0 < val_ratio < 1 and 0 < test_ratio < 1 and n_test + n_val < n):
+        raise ValueError("Need non-empty train, validation and test sets of distinct patients")
     test_p = set(pids[:n_test])
-    val_p = set(pids[n_test:n_test + n_val])
+    val_p = set(pids[n_test : n_test + n_val])
     train, val, test = [], [], []
     for pid, ss in patients.items():
         if pid in test_p:
@@ -51,42 +94,52 @@ def split_by_patient(samples, val_ratio, test_ratio, seed):
 class TMJDataset(Dataset):
     """每个 __getitem__ 返回一个 patch：(1, D, H, W) 影像 与 (D, H, W) 标签。"""
 
-    def __init__(self, samples, patch_size, pos_sample_prob=0.7, augment=False,
-                 cache=True, iters_per_epoch=1):
+    def __init__(
+        self,
+        samples,
+        patch_size,
+        pos_sample_prob=0.7,
+        augment=False,
+        cache=True,
+        iters_per_epoch=1,
+        num_classes=2,
+    ):
+        self.num_classes = num_classes
+        self._foreground = {}
         self.samples = samples
         self.patch_size = tuple(patch_size)
         self.pos_prob = pos_sample_prob
         self.augment = augment
         self.cache = cache
-        self.iters = iters_per_epoch          # 每例样本每轮被随机采 patch 的次数
+        self.iters = iters_per_epoch  # 每例样本每轮被随机采 patch 的次数
         self._cache = {}
 
     def _load(self, i):
-        i = i % len(self.samples)             # iters_per_epoch > 1 时循环复用样本
+        i = i % len(self.samples)  # iters_per_epoch > 1 时循环复用样本
         if self.cache and i in self._cache:
             return self._cache[i]
         img_path, lab_path, _ = self.samples[i]
-        img = np.asanyarray(nib.load(img_path).dataobj).astype(np.float32)
-        lab = np.asanyarray(nib.load(lab_path).dataobj).astype(np.uint8)
+        img, lab, _ = load_pair(img_path, lab_path, self.num_classes)
         if self.cache:
             self._cache[i] = (img, lab)
+            self._foreground[i] = np.argwhere(lab > 0).astype(np.int32)
         return img, lab
 
     def __len__(self):
         return len(self.samples) * self.iters
 
     # ---------------- patch 采样 ----------------
-    def _sample_patch(self, img, lab):
+    def _sample_patch(self, img, lab, fg=None):
         ps = self.patch_size
         shape = img.shape
-        if np.random.rand() < self.pos_prob and lab.sum() > 0:
+        if np.random.rand() < self.pos_prob:
             # 正样本过采样：随机选一个前景体素，以它为中心裁 patch
-            fg = np.argwhere(lab > 0)
+            if fg is None:
+                fg = np.argwhere(lab > 0)
             center = fg[np.random.randint(len(fg))]
         else:
             center = [np.random.randint(s) for s in shape]
-        lo = [int(np.clip(c - p // 2, 0, max(s - p, 0)))
-              for c, p, s in zip(center, ps, shape)]
+        lo = [int(np.clip(c - p // 2, 0, max(s - p, 0))) for c, p, s in zip(center, ps, shape)]
         sl = [slice(l, min(l + p, s)) for l, p, s in zip(lo, ps, shape)]
         img_p, lab_p = img[tuple(sl)], lab[tuple(sl)]
         # 边界不足时补零
@@ -125,9 +178,9 @@ class TMJDataset(Dataset):
 
     def __getitem__(self, i):
         img, lab = self._load(i)
-        img_p, lab_p = self._sample_patch(img, lab)
+        img_p, lab_p = self._sample_patch(img, lab, self._foreground.get(i % len(self.samples)))
         if self.augment:
             img_p, lab_p = self._augment(img_p, lab_p)
-        img_t = torch.from_numpy(img_p[None].astype(np.float32))   # (1, D, H, W)
-        lab_t = torch.from_numpy(lab_p.astype(np.int64))           # (D, H, W)
+        img_t = torch.from_numpy(img_p[None].astype(np.float32))  # (1, D, H, W)
+        lab_t = torch.from_numpy(lab_p.astype(np.int64))  # (D, H, W)
         return img_t, lab_t

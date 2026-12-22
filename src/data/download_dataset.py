@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 从 GitHub 公开仓库下载 TMJ CBCT 数据集
 （Henryblankwu/TMJ-CBCT-Segmentation-Data，47 例患者：DICOM 切片 + 左右侧 NIfTI 标注）。

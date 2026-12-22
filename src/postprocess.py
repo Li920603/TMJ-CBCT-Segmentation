@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """后处理：保留最大连通域，清除散落的假阳性体素（医学分割标准后处理）。"""
 
 import numpy as np
@@ -32,3 +31,12 @@ def remove_small_objects(pred: np.ndarray, label: int = 1, min_size: int = 100) 
         if s < min_size:
             out[cc == i] = 0
     return out
+
+
+def postprocess(pred, cfg):
+    """Full scans contain both joints. Never discard one with a global top-1 filter."""
+    if cfg.mode == "full":
+        return pred
+    for c in range(1, cfg.num_classes):
+        pred = keep_largest_component(pred, label=c)
+    return pred
